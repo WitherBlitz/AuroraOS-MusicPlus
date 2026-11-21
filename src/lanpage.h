@@ -7,8 +7,11 @@
 
 #include <stdint.h>
 
+/* Not 80: browsers try https:// first for a plain http:// address on the
+ * default port, and the console never answers that, so the page would hang a
+ * while before loading. A port of its own is opened as typed. */
 #ifndef LANPAGE_PORT
-#define LANPAGE_PORT 80u
+#define LANPAGE_PORT 8080u
 #endif
 
 /* Starts hosting: 1, or 0 with lanpage_why(). The console must be on Wi-Fi

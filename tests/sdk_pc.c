@@ -198,7 +198,8 @@ uint64_t sys_micros(void) { return micros += 50; }
 bool net_available(void) { return true; }
 bool net_connect(void) { return true; }
 const char *net_error(void) { return ""; }
-const char *net_address(void) { return "192.168.50.123"; }
+const char *pc_address = "192.168.50.123"; /* "" plays a Wi-Fi gone */
+const char *net_address(void) { return pc_address; }
 void net_on_wait(void (*fn)(uint32_t ms)) { (void)fn; }
 bool fs_mkdir(const char *p) {
   (void)p;

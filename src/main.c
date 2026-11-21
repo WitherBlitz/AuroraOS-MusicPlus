@@ -276,6 +276,14 @@ static void start_host(void) {
   if (!online())
     return;
   netfiles_drop(); /* channel 0 rests while the page is up */
+  {
+    const char *ip = net_address();
+    if (!ip || !ip[0] || !strcmp(ip, "0.0.0.0")) { /* no address: no page to open */
+      message("Wi-Fi is not connected",
+              "The 3DS has no address on the network. Check Settings > Wi-Fi, then try again.");
+      return;
+    }
+  }
   if (!lanpage_start()) {
     message("Add over LAN could not start", lanpage_why());
     return;
@@ -348,13 +356,38 @@ static void downloads_over(int stopped) {
 
 /* ---------------------------------------------------------------- the work */
 
+#define WIFI_LOST "The 3DS is not on Wi-Fi any more, so the page cannot be reached. Check Settings > Wi-Fi, then try again."
+
+/* While the page is up, the Wi-Fi is looked at once a second: when it went,
+ * the page stops and says so rather than showing an address nothing answers. */
+static int wifi_gone(void) {
+  static uint32_t looked;
+  const char *ip;
+  if (sys_millis() - looked < 1000u)
+    return 0;
+  looked = sys_millis();
+  ip = net_address();
+  return !ip || !ip[0] || !strcmp(ip, "0.0.0.0");
+}
+
 static void work(void) {
   uint64_t t0 = sys_micros();
+  if (view == V_HOST && wifi_gone()) {
+    lanpage_stop();
+    message("Wi-Fi disconnected", WIFI_LOST);
+    view = V_HOME;
+    load_places();
+    return;
+  }
   do {
     if (view == V_HOST) {
       lanpage_step();
       if (!lanpage_on()) {
-        message("Add over LAN stopped", lanpage_why());
+        const char *ip = net_address();
+        if (!ip || !ip[0])
+          message("Wi-Fi disconnected", WIFI_LOST);
+        else
+          message("Add over LAN stopped", lanpage_why());
         view = V_HOME;
         load_places();
         return;
@@ -459,7 +492,7 @@ static void draw_top(void) {
     card(40, 170);
     gfx_print(SCREEN_TOP, 40, 50, FONT_REGULAR, C_TEXT2,
               "On a laptop or phone on this Wi-Fi, open");
-    snprintf(b, sizeof(b), "http://%s/", ip && ip[0] ? ip : "?");
+    snprintf(b, sizeof(b), "http://%s:%u/", ip && ip[0] ? ip : "?", (unsigned)LANPAGE_PORT);
     text_fit(SCREEN_TOP, 40, 74, FONT_TITLE, accent, b, TW - 80);
     gfx_print(SCREEN_TOP, 40, 108, FONT_REGULAR, C_TEXT2, "and type this code there:");
     snprintf(b, sizeof(b), "%04u", (unsigned)lanpage_code());

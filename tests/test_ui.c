@@ -127,7 +127,9 @@ static DWORD WINAPI laptop_song(LPVOID arg) {
 /* ---- the script: a phase at a time, each waiting for what it needs */
 
 enum { S_HOME, S_HOST, S_SAVED, S_SONG, S_SONG_DONE, S_BACK, S_PLACE, S_BROWSE, S_DOWNLOADING,
-       S_DONE, S_SUB, S_UP, S_HOME2, S_CONFIRM, S_REMOVED, S_END };
+       S_DONE, S_SUB, S_UP, S_HOME2, S_CONFIRM, S_REMOVED, S_NOWIFI, S_WIFI_BACK, S_HOST2,
+       S_LOST, S_END };
+extern const char *pc_address; /* sdk_pc.c: the console's address, "" for none */
 static int phase, frames, timeout_shown;
 static HANDLE th;
 
@@ -312,8 +314,48 @@ uint32_t ui_script_keys(void) {
     ui_shot("11-home-removed");
     CHECK(!strstr(card_read(PLACES_FILE), "[PC music]") && ui_shows("No places yet"),
           "removed");
+    next(S_NOWIFI);
+    return 0;
+  /* No address on the network: it says so, and hosts nothing. */
+  case S_NOWIFI:
+    if (frames == 2) {
+      pc_address = "";
+      return KEY_A; /* + Add over LAN */
+    }
+    if (frames < 3 || !ui_shows("Wi-Fi is not connected"))
+      return 0;
+    ui_shot("12-no-wifi");
+    CHECK(!net_pc_port_open(LANPAGE_PORT) && !ui_shows("http://"),
+          "no page and no address when the 3DS has none");
+    next(S_WIFI_BACK);
+    return KEY_A; /* the message goes */
+  case S_WIFI_BACK:
+    if (frames < 3)
+      return 0;
+    pc_address = "192.168.50.123";
+    next(S_HOST2);
+    return KEY_A;
+  /* The address, with its port; then the Wi-Fi goes while the page is up. */
+  case S_HOST2: {
+    char want[64];
+    if (!ui_shows("type this code"))
+      return 0;
+    snprintf(want, sizeof want, "http://192.168.50.123:%u/", (unsigned)LANPAGE_PORT);
+    ui_shot("13-host-port");
+    CHECK(ui_shows(want), "the address with its port: %s", want);
+    pc_address = "";
+    next(S_LOST);
+    return 0;
+  }
+  case S_LOST:
+    if (!ui_shows("Wi-Fi disconnected"))
+      return 0;
+    ui_shot("14-wifi-lost");
+    CHECK(!net_pc_port_open(LANPAGE_PORT) && ui_shows("not on Wi-Fi any more"),
+          "the page stopped and says why");
+    pc_address = "192.168.50.123";
     next(S_END);
-    return KEY_B;
+    return KEY_A;
   }
   return 0;
 }

@@ -1,5 +1,5 @@
 /* lanpage.c: Add over LAN. While Music+ shows its Add over LAN screen, the
- * console answers on port 80 (the core's TCP channel 1; channel 0 stays the
+ * console answers on port 8080 (the core's TCP channel 1; channel 0 stays the
  * places' own) with one small page: a form for a network place's name,
  * folder, user and password, and the places there are. A place saved there is
  * in SD:/Aurora/Network.txt at once, for Music+ and the Music Player overlay.
