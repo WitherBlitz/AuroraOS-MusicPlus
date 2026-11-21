@@ -6,7 +6,8 @@
  *   Add over LAN
  *             The console hosts a small page (lanpage.c) while this screen is
  *             open; a laptop or phone on the same Wi-Fi saves a place there,
- *             and it is on the list at once. B stops it.
+ *             and it is on the list at once, or sends songs from its own
+ *             files to SD:/Music. B stops it.
  *   A place   Its folders and songs (MP3, WAV, AAF). A opens a folder or
  *             downloads a song, X downloads the folder's songs, B goes up.
  *             Songs go to SD:/Music/<Place>/..., as on the share.
@@ -64,7 +65,7 @@ static uint32_t drawn_at;
 /* Home */
 static Place places[PLACES_MAX];
 static int nplaces, hsel, htop, confirm = -1;
-static int seen_saved;
+static int seen_saved, seen_songs;
 
 /* A place's folder */
 typedef struct {
@@ -279,7 +280,7 @@ static void start_host(void) {
     message("Add over LAN could not start", lanpage_why());
     return;
   }
-  seen_saved = 0;
+  seen_saved = seen_songs = 0;
   view = V_HOST;
   dirty = 1;
 }
@@ -361,6 +362,10 @@ static void work(void) {
       if (lanpage_saved() != seen_saved) {
         seen_saved = lanpage_saved();
         load_places();
+      }
+      if (lanpage_songs() != seen_songs) {
+        seen_songs = lanpage_songs();
+        dirty = 1;
       }
     } else if (view == V_BROWSE && listing) {
       uint32_t st = 0, res = 0;
@@ -461,7 +466,7 @@ static void draw_top(void) {
     gfx_text_scaled(SCREEN_TOP, 40, 132, 4, COLOR_WHITE, "%s", b);
     text_wrap(SCREEN_TOP, 40, 172, FONT_SMALL, C_TEXT2,
               "A place saved there shows up here, in Music+ and the Music "
-              "Player at once.", TW - 80);
+              "Player at once. Songs sent from there go to SD:/Music.", TW - 80);
   } else {
     char place[48];
     place_of(path, place, sizeof(place));
@@ -548,15 +553,30 @@ static void draw_bottom(void) {
     button(2, "Y", hsel > 0 ? "Remove" : 0);
   } else if (view == V_HOST) {
     char t[64];
+    const char *in_name;
+    uint32_t in_done, in_total;
     header("Add over LAN");
-    snprintf(t, sizeof(t), "%d saved while this is open", lanpage_saved());
+    snprintf(t, sizeof(t), "%d place%s saved, %d song%s received", lanpage_saved(),
+             lanpage_saved() == 1 ? "" : "s", lanpage_songs(), lanpage_songs() == 1 ? "" : "s");
     gfx_print(SCREEN_BOTTOM, 16, 46, FONT_SMALL, C_TEXT2, "%s", t);
-    for (int i = 0, r = 0; i < nplaces && r < 4; i++, r++)
-      row(r + 1, places[i].name,
-          !strcasecmp(places[i].name, lanpage_last()) && lanpage_saved() ? "new" : 0, 0,
-          COLOR_WHITE);
-    if (!nplaces)
-      text_mid(SCREEN_BOTTOM, BW / 2, 100, FONT_REGULAR, C_TEXT2, "Waiting for a place...", BW - 40);
+    if (lanpage_receiving(&in_name, &in_done, &in_total)) {
+      int w = in_total ? (int)((uint64_t)(BW - 40) * in_done / in_total) : 0;
+      text_fit(SCREEN_BOTTOM, 20, 80, FONT_REGULAR, COLOR_WHITE, in_name, BW - 40);
+      gfx_round_rect(SCREEN_BOTTOM, 20, 104, BW - 40, 10, 5, C_ROW);
+      if (w > 0)
+        gfx_round_rect(SCREEN_BOTTOM, 20, 104, w, 10, 5, accent);
+      snprintf(t, sizeof(t), "Receiving: %u of %u KB", (unsigned)(in_done / 1024u),
+               (unsigned)(in_total / 1024u));
+      gfx_print(SCREEN_BOTTOM, 20, 122, FONT_SMALL, C_TEXT2, "%s", t);
+    } else {
+      for (int i = 0, r = 0; i < nplaces && r < 4; i++, r++)
+        row(r + 1, places[i].name,
+            !strcasecmp(places[i].name, lanpage_last()) && lanpage_saved() ? "new" : 0, 0,
+            COLOR_WHITE);
+      if (!nplaces)
+        text_mid(SCREEN_BOTTOM, BW / 2, 100, FONT_REGULAR, C_TEXT2,
+                 "Waiting for a place or songs...", BW - 40);
+    }
     button(0, "B", "Stop");
   } else if (view == V_BROWSE) {
     char t[64];

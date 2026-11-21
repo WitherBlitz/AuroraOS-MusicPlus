@@ -211,7 +211,9 @@ static void test_save(void) {
 
 typedef struct {
   const char *req;
-  int len;
+  int len, cut; /* cut: send this much, then hang up without an answer */
+  int pause;    /* send this much, wait a while, then the rest */
+  int early;    /* with pause: an answer came before the rest was sent */
   char resp[32768];
   int n, done, connected;
 } Http;
@@ -233,11 +235,26 @@ static DWORD WINAPI http_thread(LPVOID arg) {
     s = INVALID_SOCKET;
     Sleep(20);
   }
+  if (s != INVALID_SOCKET && h->cut) {
+    h->connected = 1;
+    send(s, h->req, h->cut, 0);
+    closesocket(s);
+    s = INVALID_SOCKET;
+  }
   if (s != INVALID_SOCKET) {
     h->connected = 1;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof to);
-    if (h->len)
+    if (h->pause) {
+      fd_set r;
+      struct timeval tv = {0, 600000};
+      send(s, h->req, h->pause, 0);
+      FD_ZERO(&r);
+      FD_SET(s, &r);
+      h->early = select(0, &r, NULL, NULL, &tv) > 0;
+      send(s, h->req + h->pause, h->len - h->pause, 0);
+    } else if (h->len) {
       send(s, h->req, h->len, 0);
+    }
     for (;;) {
       int r = recv(s, h->resp + h->n, (int)sizeof(h->resp) - 1 - h->n, 0);
       if (r <= 0)
@@ -252,6 +269,9 @@ static DWORD WINAPI http_thread(LPVOID arg) {
 }
 
 static Http hx;
+static int next_cut;           /* the next request is cut off after this much */
+static int next_pause;         /* the next request waits a while after this much */
+static u32 seen_in, seen_size; /* what lanpage_receiving() said on the way */
 
 /* Sends `req` and serves it; the status code, the reply in hx.resp. */
 static int http(const char *req, int len) {
@@ -260,9 +280,19 @@ static int http(const char *req, int len) {
   memset(&hx, 0, sizeof hx);
   hx.req = req;
   hx.len = len < 0 ? (int)strlen(req) : len;
+  hx.cut = next_cut;
+  hx.pause = next_pause;
+  next_cut = next_pause = 0;
+  seen_in = seen_size = 0;
   th = CreateThread(NULL, 0, http_thread, &hx, 0, NULL);
   while (!hx.done && GetTickCount() - t0 < 15000) {
+    const char *nm;
+    u32 d, t;
     lanpage_step();
+    if (lanpage_receiving(&nm, &d, &t) && d < t) {
+      seen_in = d;
+      seen_size = t;
+    }
     Sleep(1);
   }
   WaitForSingleObject(th, 2000);
@@ -396,6 +426,164 @@ static void test_page(void) {
   CHECK(!lanpage_on() && !net_pc_port_open(LANPAGE_PORT), "stopped: nothing on the port");
 }
 
+/* ---- songs sent from the laptop's own files */
+
+/* POST /upload of `n` bytes of `data`; the status code. */
+static int upload(const char *code, const char *folder, const char *name, const char *data, u32 n) {
+  static char *req;
+  char head[1024];
+  int h = snprintf(head, sizeof head,
+                   "POST /upload?code=%s&folder=%s&name=%s HTTP/1.1\r\nHost: 3ds\r\n"
+                   "Content-Type: audio/mpeg\r\nContent-Length: %u\r\n\r\n",
+                   code, folder, name, (unsigned)n);
+  free(req);
+  req = malloc((size_t)h + n + 1);
+  memcpy(req, head, (size_t)h);
+  memcpy(req + h, data, n);
+  return http(req, h + (int)n);
+}
+
+/* The card's file `rel` holds exactly `n` bytes of `data`. */
+static int card_is(const char *rel, const char *data, u32 n) {
+  long got;
+  char *d = slurp(mp_sd(rel), &got);
+  int ok = d && got == (long)n && !memcmp(d, data, n);
+  free(d);
+  return ok;
+}
+
+static void test_upload(void) {
+  enum { BIG = 3u << 20 };
+  char code[8], wrongc[8];
+  char *song = malloc(BIG), *t;
+  u32 x = 12345u;
+  int st;
+  for (u32 i = 0; i < BIG; i++) { /* noise, so a misplaced byte shows */
+    x = x * 1103515245u + 12345u;
+    song[i] = (char)(x >> 23);
+  }
+  fresh_card();
+  CHECK(lanpage_start(), "started: %s", lanpage_why());
+  snprintf(code, sizeof code, "%u", (unsigned)lanpage_code());
+  snprintf(wrongc, sizeof wrongc, "%u", lanpage_code() == 1000 ? 1001u : 1000u);
+
+  st = http("GET / HTTP/1.1\r\n\r\n", -1);
+  t = strstr(hx.resp, "\r\n\r\n");
+  CHECK(st == 200 && strstr(hx.resp, "Add songs from this device") && strstr(hx.resp, "/check?code=") &&
+            strstr(hx.resp, "type=file multiple") && t && strstr(t, "</html>"),
+        "the page offers it, whole: %d", st);
+  CHECK(t && strlen(t + 4) == (size_t)atoi(strstr(hx.resp, "Content-Length:") + 15),
+        "and says its length right");
+
+  /* The page checks the code before it sends anything. */
+  st = http("GET /check?code=00 HTTP/1.1\r\n\r\n", -1);
+  CHECK(st == 403 && strstr(hx.resp, "not the one"), "a wrong code: %d %s", st, hx.resp);
+  snprintf(hx.resp, 64, "GET /check?code=%s HTTP/1.1\r\n\r\n", code);
+  st = http(strdup(hx.resp), -1);
+  CHECK(st == 204, "the right one: %d", st);
+
+  /* A song of 3 MB, as the page sends it: whole on the card, in its folder. */
+  st = upload(code, "From%20PC", "Big%20Song.mp3", song, BIG);
+  CHECK(st == 200 && strstr(hx.resp, "on the 3DS, in SD:/Music/From PC"), "sent: %d %s", st,
+        strstr(hx.resp, "\r\n\r\n") ? strstr(hx.resp, "\r\n\r\n") + 4 : hx.resp);
+  CHECK(card_is("/Music/From PC/Big Song.mp3", song, BIG), "byte for byte on the card");
+  CHECK(!card_has("/Music/From PC/Big Song.mp3.part"), "no .part left");
+  CHECK(lanpage_songs() == 1, "counted: %d", lanpage_songs());
+  CHECK(seen_size == BIG && seen_in > 0, "the 3DS showed it coming in: %u of %u", (unsigned)seen_in,
+        (unsigned)seen_size);
+
+  /* The same name again: the new one. And no folder: Uploads. */
+  st = upload(code, "From%20PC", "Big%20Song.mp3", song + 7, 300000);
+  CHECK(st == 200 && card_is("/Music/From PC/Big Song.mp3", song + 7, 300000), "replaced: %d", st);
+  st = upload(code, "", "a.wav", song, 5000);
+  CHECK(st == 200 && card_is("/Music/Uploads/a.wav", song, 5000), "no folder: Uploads: %d", st);
+
+  /* Refused, with the reason, and nothing written; a big one is read to its
+   * end first, so the browser sees the answer. */
+  next_pause = 300 + 50000; /* the headers and some of the song, then a wait */
+  st = upload(wrongc, "X", "w.mp3", song, 1u << 20);
+  CHECK(st == 403 && strstr(hx.resp, "not the one") && !card_has("/Music/X"),
+        "a wrong code: %d %s", st, hx.resp);
+  CHECK(!hx.early, "the answer waits for the rest of the song");
+  st = upload(code, "X", "cover.jpg", song, 1000);
+  CHECK(st == 415 && !card_has("/Music/X"), "not a song: %d", st);
+  st = upload(code, "X", "e.mp3", song, 0);
+  CHECK(st == 411 && !card_has("/Music/X/e.mp3"), "empty: %d", st);
+  {
+    char longname[700];
+    memset(longname, 'n', sizeof longname - 5);
+    memcpy(longname + sizeof longname - 5, ".mp3", 5);
+    st = upload(code, "X", longname, song, 1000);
+    CHECK(st == 400 && !card_has("/Music/X"), "a query too long: %d", st);
+  }
+
+  /* Names that try to leave Music/ stay in it. */
+  st = upload(code, "..", "..%2F..%2FAurora%2Fevil.mp3", song, 100);
+  CHECK(st == 200 && card_is("/Music/Uploads/.._.._Aurora_evil.mp3", song, 100) &&
+            !card_has("/Aurora/evil.mp3") && !card_has("/evil.mp3"),
+        "a name with ../: %d %s", st, strstr(hx.resp, "\r\n\r\n") ? strstr(hx.resp, "\r\n\r\n") + 4 : "");
+  st = upload(code, "..%5C..%5CAurora", "b%3A%3F.mp3", song, 100);
+  CHECK(st == 200 && card_is("/Music/.._.._Aurora/b__.mp3", song, 100) && !card_has("/Aurora/b__.mp3"),
+        "a folder with ..\\ and a name with : ?: %d", st);
+  st = upload(code, "C%3A", "c.mp3", song, 100);
+  CHECK(st == 200 && card_is("/Music/C_/c.mp3", song, 100), "a drive letter as the folder: %d", st);
+
+  /* Cut off half way: nothing left on the card, and the next one is served. */
+  {
+    char head[256];
+    static char *req;
+    int h = snprintf(head, sizeof head,
+                     "POST /upload?code=%s&folder=Cut&name=cut.mp3 HTTP/1.1\r\nContent-Length: %u\r\n\r\n",
+                     code, (unsigned)BIG);
+    req = malloc((size_t)h + BIG);
+    memcpy(req, head, (size_t)h);
+    memcpy(req + h, song, BIG);
+    next_cut = h + 600000;
+    http(req, h + BIG);
+    for (int i = 0; i < 400 && lanpage_receiving(&(const char *){0}, &(u32){0}, &(u32){0}); i++) {
+      lanpage_step();
+      Sleep(1);
+    }
+    CHECK(!card_has("/Music/Cut/cut.mp3.part") && !card_has("/Music/Cut/cut.mp3"),
+          "a cut-off song leaves nothing");
+    free(req);
+    st = http("GET / HTTP/1.0\r\n\r\n", -1);
+    CHECK(st == 200, "served after it: %d", st);
+  }
+  CHECK(lanpage_songs() == 6, "six songs counted: %d", lanpage_songs());
+
+  /* Stopped in the middle of one: nothing half there either. */
+  {
+    char head[256];
+    static char *req;
+    int h = snprintf(head, sizeof head,
+                     "POST /upload?code=%s&folder=Stop&name=s.mp3 HTTP/1.1\r\nContent-Length: %u\r\n\r\n",
+                     code, (unsigned)BIG);
+    req = malloc((size_t)h + BIG);
+    memcpy(req, head, (size_t)h);
+    memcpy(req + h, song, BIG);
+    {
+      HANDLE th;
+      memset(&hx, 0, sizeof hx);
+      hx.req = req;
+      hx.len = h + BIG;
+      th = CreateThread(NULL, 0, http_thread, &hx, 0, NULL);
+      for (int i = 0; i < 3000 && !card_has("/Music/Stop/s.mp3.part"); i++) {
+        lanpage_step();
+        Sleep(1);
+      }
+      lanpage_stop();
+      WaitForSingleObject(th, 5000);
+      CloseHandle(th);
+    }
+    CHECK(!card_has("/Music/Stop/s.mp3.part") && !card_has("/Music/Stop/s.mp3"),
+          "B in the middle of a song leaves nothing");
+    free(req);
+  }
+  CHECK(!lanpage_on() && !net_pc_port_open(LANPAGE_PORT), "stopped: nothing on the port");
+  free(song);
+}
+
 /* ---- downloads */
 
 static int same_file(const char *a, const char *b) {
@@ -505,6 +693,8 @@ int main(int argc, char **argv) {
   test_save();
   printf("the Add over LAN page\n");
   test_page();
+  printf("songs from the laptop\n");
+  test_upload();
   printf("downloads\n");
   test_download();
   printf("%d checks, %d failed\n", checks, fails);

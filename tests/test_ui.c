@@ -82,10 +82,52 @@ static DWORD WINAPI laptop(LPVOID arg) {
   return 0;
 }
 
+/* A song from the laptop's files, sent as the page sends it: 1 MB, slowly
+ * enough to see it come in. */
+#define SONG_BYTES (1u << 20)
+static volatile int song_done, song_status;
+static char *song;
+
+static DWORD WINAPI laptop_song(LPVOID arg) {
+  char req[512], resp[2048];
+  struct sockaddr_in sa;
+  SOCKET s;
+  int n = 0, r;
+  DWORD to = 8000;
+  (void)arg;
+  song = malloc(SONG_BYTES);
+  for (uint32_t i = 0; i < SONG_BYTES; i++)
+    song[i] = (char)(i * 7u + (i >> 9));
+  snprintf(req, sizeof req,
+           "POST /upload?code=%u&folder=From%%20PC&name=My%%20Song.mp3 HTTP/1.1\r\nHost: 3ds\r\n"
+           "Content-Length: %u\r\n\r\n",
+           (unsigned)lanpage_code(), SONG_BYTES);
+  memset(&sa, 0, sizeof sa);
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(LANPAGE_PORT);
+  sa.sin_addr.s_addr = htonl(0x7F000001u);
+  s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof to);
+  if (connect(s, (struct sockaddr *)&sa, sizeof sa) == 0) {
+    send(s, req, (int)strlen(req), 0);
+    for (uint32_t at = 0; at < SONG_BYTES; at += 65536u) {
+      send(s, song + at, 65536, 0);
+      Sleep(60);
+    }
+    while ((r = recv(s, resp + n, (int)sizeof(resp) - 1 - n, 0)) > 0)
+      n += r;
+  }
+  resp[n] = 0;
+  closesocket(s);
+  song_status = n > 12 ? atoi(resp + 9) : -1;
+  song_done = 1;
+  return 0;
+}
+
 /* ---- the script: a phase at a time, each waiting for what it needs */
 
-enum { S_HOME, S_HOST, S_SAVED, S_BACK, S_PLACE, S_BROWSE, S_DOWNLOADING, S_DONE, S_SUB,
-       S_UP, S_HOME2, S_CONFIRM, S_REMOVED, S_END };
+enum { S_HOME, S_HOST, S_SAVED, S_SONG, S_SONG_DONE, S_BACK, S_PLACE, S_BROWSE, S_DOWNLOADING,
+       S_DONE, S_SUB, S_UP, S_HOME2, S_CONFIRM, S_REMOVED, S_END };
 static int phase, frames, timeout_shown;
 static HANDLE th;
 
@@ -161,8 +203,36 @@ uint32_t ui_script_keys(void) {
     ui_shot("3-host-saved");
     CHECK(laptop_status == 200, "the laptop's save: %d", laptop_status);
     CHECK(strstr(card_read(PLACES_FILE), "[PC music]") != 0, "in Network.txt");
+    CHECK(ui_shows("1 place saved, 0 songs received"), "the count");
+    th = CreateThread(NULL, 0, laptop_song, NULL, 0, NULL);
+    next(S_SONG);
+    return 0;
+  case S_SONG:
+    if (!ui_shows("Receiving:"))
+      return 0;
+    ui_shot("3b-host-receiving");
+    CHECK(ui_shows("My Song.mp3"), "the song's name while it comes in");
+    next(S_SONG_DONE);
+    return 0;
+  case S_SONG_DONE: {
+    char p[300];
+    if (!song_done || !ui_shows("1 song received"))
+      return 0;
+    ui_shot("3c-host-song");
+    snprintf(p, sizeof p, "%s", mp_sd("/Music/From PC/My Song.mp3"));
+    {
+      FILE *f = fopen(p, "rb");
+      char *d = malloc(SONG_BYTES + 1);
+      size_t n = f ? fread(d, 1, SONG_BYTES + 1, f) : 0;
+      CHECK(song_status == 200 && n == SONG_BYTES && !memcmp(d, song, SONG_BYTES),
+            "the song on the card: %d, %u bytes", song_status, (unsigned)n);
+      if (f)
+        fclose(f);
+      free(d);
+    }
     next(S_BACK);
     return KEY_B;
+  }
   case S_BACK:
     if (frames < 3)
       return 0;

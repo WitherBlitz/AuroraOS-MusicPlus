@@ -1,5 +1,6 @@
 /* Add over LAN (lanpage.c): a small web page on this console where a laptop
- * or phone on the same network adds a network place to SD:/Aurora/Network.txt.
+ * or phone on the same network adds a network place to SD:/Aurora/Network.txt,
+ * or sends songs from its own files to SD:/Music.
  * Hosted only between lanpage_start() and lanpage_stop(). */
 #ifndef MUSICPLUS_LANPAGE_H
 #define MUSICPLUS_LANPAGE_H
@@ -22,5 +23,8 @@ const char *lanpage_why(void);
 uint32_t lanpage_code(void);  /* the code the page asks for, 1000-9999 */
 int lanpage_saved(void);      /* places saved since it started */
 const char *lanpage_last(void); /* the last one's name */
+int lanpage_songs(void);      /* songs sent from the page since it started */
+/* A song coming in now: its name, and how much of it (0 when none). */
+int lanpage_receiving(const char **name, uint32_t *done, uint32_t *total);
 
 #endif
