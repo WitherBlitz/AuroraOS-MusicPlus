@@ -585,12 +585,13 @@ static void draw_bottom(void) {
     button(1, "A", "Open");
     button(2, "Y", hsel > 0 ? "Remove" : 0);
   } else if (view == V_HOST) {
-    char t[64];
+    char t[96];
     const char *in_name;
     uint32_t in_done, in_total;
     header("Add over LAN");
-    snprintf(t, sizeof(t), "%d place%s saved, %d song%s received", lanpage_saved(),
-             lanpage_saved() == 1 ? "" : "s", lanpage_songs(), lanpage_songs() == 1 ? "" : "s");
+    snprintf(t, sizeof(t), "%d place%s saved, %d song%s received, %d visit%s", lanpage_saved(),
+             lanpage_saved() == 1 ? "" : "s", lanpage_songs(), lanpage_songs() == 1 ? "" : "s",
+             lanpage_visits(), lanpage_visits() == 1 ? "" : "s");
     gfx_print(SCREEN_BOTTOM, 16, 46, FONT_SMALL, C_TEXT2, "%s", t);
     if (lanpage_receiving(&in_name, &in_done, &in_total)) {
       int w = in_total ? (int)((uint64_t)(BW - 40) * in_done / in_total) : 0;

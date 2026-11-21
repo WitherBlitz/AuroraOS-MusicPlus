@@ -40,7 +40,7 @@ account.aurora3ds.xyz/developer.
 ## How it works
 
 - `src/main.c`: the screens.
-- `src/lanpage.c`: the Add over LAN page. It uses HTTP/1.0 on port 8080, one connection at a time,
+- `src/lanpage.c`: the Add over LAN page. It uses HTTP/1.0 on port 5850, one connection at a time,
   and the form needs the code shown on the 3DS. Five wrong codes in a row pick a new one. Songs
   come as `POST /upload?code=..&folder=..&name=..` with the file as the body (after a
   `GET /check?code=..`), written 32 KB at a time to `<song>.part` and renamed once whole, so a

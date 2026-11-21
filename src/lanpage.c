@@ -1,5 +1,5 @@
 /* lanpage.c: Add over LAN. While Music+ shows its Add over LAN screen, the
- * console answers on port 8080 (the core's TCP channel 1; channel 0 stays the
+ * console answers on port 5850 (the core's TCP channel 1; channel 0 stays the
  * places' own) with one small page: a form for a network place's name,
  * folder, user and password, and the places there are. A place saved there is
  * in SD:/Aurora/Network.txt at once, for Music+ and the Music Player overlay.
@@ -33,7 +33,7 @@
 enum { L_OFF, L_LISTEN, L_READ, L_UPLOAD, L_DRAIN, L_WRITE, L_CLOSING };
 static int st = L_OFF;
 static uint32_t code, t0;
-static int saved, wrong;
+static int saved, wrong, visits;
 static char why[120], last[40];
 static char req[REQ_MAX + 1];
 static uint32_t req_n;
@@ -522,7 +522,7 @@ int lanpage_start(void) {
     return 1;
   why[0] = last[0] = note[0] = 0;
   f_name[0] = f_path[0] = f_user[0] = 0;
-  saved = wrong = songs = 0;
+  saved = wrong = songs = visits = 0;
   req_n = 0;
   if (!appnet_ready() || !appnet_online()) {
     snprintf(why, sizeof(why), "not on Wi-Fi: join a network in Settings > Wi-Fi");
@@ -543,6 +543,7 @@ void lanpage_step(void) {
   case L_LISTEN:
     if (s == WIFI_TCP_OPEN) {
       st = L_READ;
+      visits++; /* a browser reached the console */
       req_n = 0;
       req[0] = 0;
       t0 = timer_ticks();
@@ -627,6 +628,7 @@ const char *lanpage_why(void) { return why; }
 uint32_t lanpage_code(void) { return code; }
 int lanpage_saved(void) { return saved; }
 int lanpage_songs(void) { return songs; }
+int lanpage_visits(void) { return visits; }
 
 int lanpage_receiving(const char **name, uint32_t *done, uint32_t *total) {
   if (st != L_UPLOAD)
