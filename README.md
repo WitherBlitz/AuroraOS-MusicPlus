@@ -1,0 +1,69 @@
+# Music+
+
+An AuroraOS app (C SDK) for the network places that AuroraOS's **Music Player** overlay plays
+(L + Up + START), and for bringing music from them onto the 3DS's SD card.
+
+- **Add over LAN**: Music+ shows a web address and a code. Open the address on a laptop or phone
+  on the same Wi-Fi, type the code, and fill in a shared folder: for example
+  `\\192.168.1.20\Music`, with that PC's user and password. The place is saved to
+  `SD:/Aurora/Network.txt` and shows up at once, in Music+ and in the Music Player. The page is
+  hosted only while that screen is open; **B** stops it.
+- **A place** opens its folders. **A** on a song downloads it, and **X** downloads every song in
+  the folder shown. Songs go to `SD:/Music/<Place>/...`, in the same folders as on the share. A
+  download that was cut off carries on next time, and a song that is already there is skipped.
+- **Y** removes a place. Songs already downloaded stay.
+
+Network places are Windows/Samba shares (SMB 2.0.2/2.1, NTLMv2 sign-in) and HTTP folder
+listings. A share that requires SMB signing is refused, with the reason shown. A drive letter
+such as `Z:` exists only on that PC: give its network address instead, which File Explorer shows
+beside the drive letter.
+
+Music, WAV and AAF files are listed and downloaded (`.mp3`, `.wav`, `.aaf`); other files are left
+out.
+
+## Building
+
+Needs devkitARM and AuroraOS's C SDK (`sdk/aurcc.py` in the AuroraOS repository):
+
+```
+python <AuroraOS>/sdk/aurcc.py build src -o Music+.bin
+```
+
+Copy `Music+.bin` to `SD:/Aurora/Apps/C/`. To publish it on aShop, upload the `.bin` at
+account.aurora3ds.xyz/developer.
+
+## How it works
+
+- `src/main.c`: the screens.
+- `src/lanpage.c`: the Add over LAN page. It uses HTTP/1.0 on port 80, one connection at a time,
+  and the form needs the code shown on the 3DS. Five wrong codes in a row pick a new one.
+- `src/places.c`: reads and changes `Network.txt`, writing it to `Network.txt.new` first.
+- `src/download.c`: downloads in 64 KB pieces into `<song>.part`, renamed once whole.
+- `src/netfiles.c`, `src/netsmb.c`: AuroraOS's own network place code (from `src/os/` in the
+  AuroraOS repository), copied with the changes an app needs, each listed at the top of the file.
+
+Apps reach the network through the SDK's runtime, which links AuroraOS's own network code. The
+SDK's sockets cannot listen for a connection, so Music+ uses the core's two TCP channels directly
+(`src/osnet.h`): channel 0 to the places, channel 1 for the Add over LAN page. That needs an
+AuroraOS whose ARM11 core is 127 or later (Beta 7 and later).
+
+## Tests (on a PC)
+
+`tests/` builds the real code for Windows with zig (`python -m ziglang cc -target
+x86-windows-gnu`):
+
+- **`test_mp`** (78 checks) uses real sockets on 127.0.0.1:
+  - folder addresses, names, and saving and removing places, the file's limits included;
+  - the Add over LAN page, through an HTTP client: codes, errors, a place that lists at once,
+    form escaping, idle connections, listening again, stopping;
+  - downloads from a local SMB server (impacket, made-up account) and an HTTP folder, compared
+    byte for byte, including resuming a `.part`.
+- **`test_ui`** (18 checks) runs the real screens with the SDK's drawing and buttons standing in.
+  It goes through a whole session (Add over LAN with a laptop thread saving a place, browsing,
+  downloading, removing) and records screenshots, which `render.py` draws.
+
+Not tested on a console yet.
+
+## Licence
+
+GPL-3.0, as AuroraOS, whose code it includes (`LICENSE`).
