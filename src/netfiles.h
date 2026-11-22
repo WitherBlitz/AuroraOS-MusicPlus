@@ -25,6 +25,12 @@ int netfiles_step(int fresh, const char *path, u32 op, u32 offset, u8 *dst,
 
 /* Why the last request failed, in a few words. */
 const char *netfiles_why(void);
+/* Music+: the shares of the Windows PC at `host` (an address or a name),
+ * signed in as `user` ("PC\\name", or a Microsoft account's email) with
+ * `pass`: as a LIST answers, one folder per disk share. A step a frame, as
+ * netfiles_step. */
+int netfiles_shares_step(int fresh, const char *host, const char *user, const char *pass,
+                         u8 *dst, u32 max, u32 *status, u32 *result);
 
 /* Lets the connection go: before the OS's own network calls, which need the
  * TCP rings, and when the Home Menu is left. */

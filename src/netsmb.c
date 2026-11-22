@@ -1,6 +1,9 @@
-/* Copied from AuroraOS (src/os/NetSmb.c, GPL-3.0) for Music+, changed only where
+/* Copied from AuroraOS (src/os/NetSmb.c, GPL-3.0) for Music+, changed where
  * an app differs from the OS: net_connect() is netf_connect(), since the
- * SDK has a net_connect() of its own; the includes. */
+ * SDK has a net_connect() of its own; the includes. Music+ adds listing a
+ * PC's shares: a LIST on share "IPC$" opens the srvsvc pipe and asks
+ * NetrShareEnum (DCE/RPC over FSCTL_PIPE_TRANSCEIVE), and answers with the
+ * PC's disk shares as folders. */
 /* SMB 2.0.2 / 2.1 for network places (docs/plugins.md): an NTLMv2 sign-in in
  * SPNEGO, a tree on one share, then CREATE, QUERY_DIRECTORY, READ and CLOSE,
  * one request at a time over the background TCP connection, a step per frame.
@@ -16,6 +19,7 @@ enum {
   CMD_CREATE = 5,
   CMD_CLOSE = 6,
   CMD_READ = 8,
+  CMD_IOCTL = 0x0B,
   CMD_QUERY_DIRECTORY = 0x0E,
 };
 
@@ -32,6 +36,7 @@ enum {
 #define ST_PATH_NOT_FOUND 0xC000003Au
 #define ST_NOT_A_DIRECTORY 0xC0000103u
 #define ST_FILE_IS_A_DIRECTORY 0xC00000BAu
+#define ST_BUFFER_OVERFLOW 0x80000005u
 
 #define HDR      64u
 #define READ_MAX 65536u
@@ -55,8 +60,8 @@ static u32 tree, dialect, max_read;
 static int waiting; /* a request is out: wait for its answer */
 
 /* The request. */
-enum { R_CREATE, R_QUERY, R_READ, R_CLOSE, R_DONE };
-static int rphase, r_first, r_create_dir;
+enum { R_CREATE, R_QUERY, R_READ, R_BIND, R_ENUM, R_CLOSE, R_DONE };
+static int rphase, r_first, r_create_dir, r_pipe;
 static u8 file_id[16];
 static u32 r_status, r_result;
 
@@ -599,6 +604,149 @@ static int send_read(u64 at, u32 n) {
   return send_cmd(CMD_READ, 49);
 }
 
+/* ---- a PC's shares: srvsvc over the IPC$ pipe */
+
+static int is_ipc(const char *share) {
+  return (share[0] | 32) == 'i' && (share[1] | 32) == 'p' && (share[2] | 32) == 'c' &&
+         share[3] == '$' && !share[4];
+}
+
+static int send_create_pipe(void) {
+  static u8 name[16];
+  u8 *b = body();
+  u32 n = u16_of(name, "srvsvc", 0);
+  zero(b, 57);
+  w16(b, 57);
+  w32(b + 4, 2);              /* impersonation */
+  w32(b + 24, 0x0012019Fu);   /* read and write the pipe */
+  w32(b + 32, 3);             /* share read, write */
+  w32(b + 36, 1);             /* open an existing one */
+  w32(b + 40, 0x40u);         /* not a directory */
+  w16(b + 44, HDR + 56);
+  w16(b + 46, n);
+  copy(b + 56, name, n);
+  return send_cmd(CMD_CREATE, 56 + n);
+}
+
+/* One DCE/RPC message to the pipe, its answer back in the IOCTL's output. */
+static int send_transceive(const u8 *in, u32 n) {
+  u8 *b = body();
+  zero(b, 56);
+  w16(b, 57);
+  w32(b + 4, 0x0011C017u); /* FSCTL_PIPE_TRANSCEIVE */
+  copy(b + 8, file_id, 16);
+  w32(b + 24, HDR + 56);   /* input */
+  w32(b + 28, n);
+  w32(b + 44, 16384);      /* most output */
+  w32(b + 48, 1);          /* an FSCTL */
+  copy(b + 56, in, n);
+  return send_cmd(CMD_IOCTL, 56 + n);
+}
+
+/* The bind: srvsvc 3.0 in NDR. */
+static int send_bind(void) {
+  static const u8 bind[72] = {
+      5, 0, 11, 3, 0x10, 0, 0, 0, 72, 0, 0, 0, 1, 0, 0, 0, /* header, call 1 */
+      0xB8, 0x10, 0xB8, 0x10, 0, 0, 0, 0,                   /* 4280, 4280, group */
+      1, 0, 0, 0, 0, 0, 1, 0,                               /* one context, id 0 */
+      0xC8, 0x4F, 0x32, 0x4B, 0x70, 0x16, 0xD3, 0x01, 0x12, 0x78, 0x5A, 0x47,
+      0xBF, 0x6E, 0xE1, 0x88, 3, 0, 0, 0,                   /* srvsvc 3.0 */
+      0x04, 0x5D, 0x88, 0x8A, 0xEB, 0x1C, 0xC9, 0x11, 0x9F, 0xE8, 0x08, 0x00,
+      0x2B, 0x10, 0x48, 0x60, 2, 0, 0, 0};                  /* NDR 2.0 */
+  return send_transceive(bind, sizeof(bind));
+}
+
+/* NetrShareEnum (opnum 15) at level 1: no server name, an empty container,
+ * no length limit, resume handle 0. */
+static int send_enum(void) {
+  static const u8 req[60] = {
+      5, 0, 0, 3, 0x10, 0, 0, 0, 60, 0, 0, 0, 2, 0, 0, 0, /* header, call 2 */
+      36, 0, 0, 0, 0, 0, 15, 0,                          /* alloc hint, ctx, opnum */
+      0, 0, 0, 0,                                        /* ServerName: null */
+      1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 2, 0,                /* level 1, its arm, ref */
+      0, 0, 0, 0, 0, 0, 0, 0,                            /* 0 entries, no buffer */
+      0xFF, 0xFF, 0xFF, 0xFF,                            /* no limit */
+      8, 0, 2, 0, 0, 0, 0, 0};                           /* resume handle 0 */
+  return send_transceive(req, sizeof(req));
+}
+
+/* The IOCTL's output: its bytes and length; 0 when there is none. */
+static const u8 *ioctl_out(u32 *n) {
+  u32 off = r32(rbody() + 32), len = r32(rbody() + 36);
+  if ((rstatus() != ST_OK && rstatus() != ST_BUFFER_OVERFLOW) || off < HDR ||
+      off - HDR + len > rlen() || len < 16)
+    return 0;
+  *n = len;
+  return rx + 4 + off;
+}
+
+/* An NDR string at p (max count, offset, actual count, UTF-16): its UTF-8
+ * into out; the bytes it took, 4-aligned, or 0. */
+static u32 ndr_string(const u8 *p, u32 left, char *out, u32 max) {
+  u32 count, bytes;
+  if (left < 12)
+    return 0;
+  count = r32(p + 8);
+  bytes = count * 2u;
+  if (count > 1024u || 12u + bytes > left)
+    return 0;
+  net_utf8(out, max, (const u16 *)(p + 12), count && !r16(p + 12 + bytes - 2) ? count - 1 : count);
+  return (12u + bytes + 3u) & ~3u;
+}
+
+/* SHARE_INFO_1 entries into dst as folders: disk shares, not the hidden
+ * administrative ones (C$, ADMIN$). */
+static void take_shares(const u8 *d, u32 n, u8 *dst, u32 max, u32 *used) {
+  static char name[200], remark[200];
+  static u32 types[64], refs[64][2];
+  const u8 *p = d + 24, *end = d + n;
+  u32 count, i;
+  if (n < 24 + 24 || d[2] != 2) /* a response */
+    return;
+  if (r32(p + 8) == 0 || r32(p + 16) == 0) /* no container, or no array */
+    return;
+  count = r32(p + 12);
+  p += 20;
+  if (p + 4 > end || r32(p) < count)
+    return;
+  p += 4;
+  if (count > 64u || p + count * 12u > end)
+    return;
+  for (i = 0; i < count; i++) {
+    refs[i][0] = r32(p);
+    types[i] = r32(p + 4);
+    refs[i][1] = r32(p + 8);
+    p += 12;
+  }
+  for (i = 0; i < count; i++) {
+    u32 took, l;
+    name[0] = remark[0] = 0;
+    if (refs[i][0]) {
+      if (!(took = ndr_string(p, (u32)(end - p), name, sizeof(name))))
+        return;
+      p += took;
+    }
+    if (refs[i][1]) {
+      if (!(took = ndr_string(p, (u32)(end - p), remark, sizeof(remark))))
+        return;
+      p += took;
+    }
+    l = 0;
+    while (name[l])
+      l++;
+    /* Disk shares only, and not hidden ones: special (C$, ADMIN$) or a name
+     * ending in $, which Windows keeps out of lists. */
+    if ((types[i] & 0x0FFFFFFFu) != 0 || (types[i] & 0x80000000u) || !l || name[l - 1] == '$')
+      continue;
+    if (*used + l + 2 <= max) {
+      dst[(*used)++] = AURORA_FILE_DIR;
+      copy(dst + *used, (const u8 *)name, l + 1);
+      *used += l + 1;
+      r_result++;
+    }
+  }
+}
+
 /* Directory entries into dst: a flags byte, the UTF-8 name, a NUL. */
 static void take_entries(const u8 *p, u32 n, u8 *dst, u32 max, u32 *used) {
   static char name[600];
@@ -638,6 +786,7 @@ int smb_step(const NetPlace *pl, int fresh, const char *rel, u32 op, u32 offset,
     r_result = 0;
     used = 0;
     r_create_dir = op == AURORA_FILE_LIST ? 1 : op == AURORA_FILE_READ ? 0 : 2;
+    r_pipe = op == AURORA_FILE_LIST && is_ipc(pl->share);
     if (waiting && sphase == S_READY) {
       /* A request was cut off: its answer is still to come; start over. */
       net_close();
@@ -664,7 +813,9 @@ int smb_step(const NetPlace *pl, int fresh, const char *rel, u32 op, u32 offset,
           goto done;
         }
         copy(file_id, rbody() + 64, 16);
-        if (op == AURORA_FILE_SIZE) {
+        if (r_pipe) {
+          rphase = R_BIND;
+        } else if (op == AURORA_FILE_SIZE) {
           u64 size = r64(rbody() + 48);
           r_result = size > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)size;
           rphase = R_CLOSE;
@@ -714,6 +865,34 @@ int smb_step(const NetPlace *pl, int fresh, const char *rel, u32 op, u32 offset,
           rphase = R_CLOSE;
         break;
       }
+      case R_BIND: {
+        u32 n = 0;
+        const u8 *o = ioctl_out(&n);
+        if (!o || o[2] != 12) { /* bind_ack */
+          if (rstatus() != ST_OK)
+            fail_status(rstatus(), "the PC would not list its shares: ");
+          else
+            net_why("the PC would not list its shares", 0);
+          rphase = R_CLOSE;
+          break;
+        }
+        rphase = R_ENUM;
+        break;
+      }
+      case R_ENUM: {
+        u32 n = 0;
+        const u8 *o = ioctl_out(&n);
+        if (!o || o[2] != 2) {
+          if (rstatus() != ST_OK)
+            fail_status(rstatus(), "the PC would not list its shares: ");
+          else
+            net_why("the PC would not list its shares", 0);
+        } else {
+          take_shares(o, n, dst, max, &used);
+        }
+        rphase = R_CLOSE;
+        break;
+      }
       case R_CLOSE:
         rphase = R_DONE;
         goto done;
@@ -722,7 +901,15 @@ int smb_step(const NetPlace *pl, int fresh, const char *rel, u32 op, u32 offset,
     }
     switch (rphase) {
     case R_CREATE:
-      if (!send_create(pl, rel, r_create_dir))
+      if (!(r_pipe ? send_create_pipe() : send_create(pl, rel, r_create_dir)))
+        return NET_LATER;
+      break;
+    case R_BIND:
+      if (!send_bind())
+        return NET_LATER;
+      break;
+    case R_ENUM:
+      if (!send_enum())
         return NET_LATER;
       break;
     case R_QUERY:

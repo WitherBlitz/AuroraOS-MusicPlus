@@ -30,6 +30,8 @@ int net_pc_port_open(u32 port);
 #define KEY_X    (1u << 10)
 #define KEY_Y    (1u << 11)
 #define KEY_DOWN (1u << 7)
+#define KEY_UP   (1u << 6)
+#define KEY_START (1u << 3)
 
 static int checks, fails, smb_port;
 static char media[260];
@@ -126,16 +128,91 @@ static DWORD WINAPI laptop_song(LPVOID arg) {
 
 /* ---- the script: a phase at a time, each waiting for what it needs */
 
-enum { S_HOME, S_HOST, S_SAVED, S_SONG, S_SONG_DONE, S_BACK, S_PLACE, S_BROWSE, S_DOWNLOADING,
-       S_DONE, S_SUB, S_UP, S_HOME2, S_CONFIRM, S_REMOVED, S_NOWIFI, S_WIFI_BACK, S_HOST2,
-       S_LOST, S_END };
+enum { S_HOME, S_TO_LAN, S_HOST, S_SAVED, S_SONG, S_SONG_DONE, S_BACK, S_PLACE, S_BROWSE,
+       S_DOWNLOADING, S_DONE, S_SUB, S_UP, S_HOME2, S_CONFIRM, S_REMOVED, S_NOWIFI, S_WIFI_BACK,
+       S_HOST2, S_LOST, S_FORM, S_KB_NAME, S_NAMED, S_FOLDERED, S_USERED, S_PASSED, S_HAND_SAVED,
+       S_FIND, S_FIND_PCS, S_FIND_USER, S_FIND_PASS, S_FIND_SHARES, S_FIND_FORM, S_FIND_SAVED,
+       S_END };
+
+/* ---- typing on the on-screen keyboard by tapping its keys (kbd.c's layout) */
+static const char *const kb_rows[2][4] = {
+    {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"},
+    {"1234567890", "\\/:.-_@#$%", "!&*()+=?'", ";,~^[]{}"}};
+static int taps[256][2], ntaps, tap_at, tap_gap, kb_sym;
+
+static void tap_key(int r, int c) {
+  int x, n;
+  if (r == 4) {
+    static const int ws[5] = {46, 46, 108, 46, 54};
+    x = 4;
+    for (int i = 0; i < c; i++)
+      x += ws[i] + 3;
+    x += ws[c] / 2;
+  } else {
+    n = (int)strlen(kb_rows[kb_sym][r]);
+    x = (320 - (n * 28 + (n - 1) * 3)) / 2 + c * 31 + 14;
+  }
+  taps[ntaps][0] = x;
+  taps[ntaps][1] = 76 + r * 31 + 14;
+  ntaps++;
+}
+
+/* Taps for `t`, then Done. */
+static void type_text(const char *t) {
+  ntaps = tap_at = 0;
+  kb_sym = 0;
+  for (; *t; t++) {
+    char ch = *t, low = (char)(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch);
+    int found = 0;
+    if (ch == ' ') {
+      tap_key(4, 2);
+      continue;
+    }
+    for (int page = 0; page < 2 && !found; page++)
+      for (int r = 0; r < 4 && !found; r++) {
+        const char *k = strchr(kb_rows[page][r], page ? ch : low);
+        if (!k)
+          continue;
+        if (kb_sym != page) {
+          tap_key(4, 1); /* the other page */
+          kb_sym = page;
+        }
+        if (ch != low)
+          tap_key(4, 0); /* shift, for one capital */
+        tap_key(r, (int)(k - kb_rows[page][r]));
+        found = 1;
+      }
+  }
+  tap_key(4, 4); /* Done */
+}
+
+int ui_script_touch(int *x, int *y) {
+  if (tap_at >= ntaps)
+    return 0;
+  if (tap_gap) { /* a frame up between taps */
+    tap_gap = 0;
+    return 0;
+  }
+  *x = taps[tap_at][0];
+  *y = taps[tap_at][1];
+  tap_at++;
+  tap_gap = 1;
+  return 1;
+}
+
+static int typing(void) { return tap_at < ntaps; }
+
+static PROCESS_INFORMATION pi; /* the stand-in PC (nbns_pc.py), stopped at the end */
 extern const char *pc_address; /* sdk_pc.c: the console's address, "" for none */
 static int phase, frames, timeout_shown;
 static HANDLE th;
 
+static int seen; /* frames since the phase's screen came up */
+
 static void next(int p) {
   phase = p;
   frames = 0;
+  seen = 0;
 }
 
 static char *card_read(const char *rel) {
@@ -188,7 +265,16 @@ uint32_t ui_script_keys(void) {
     if (frames < 5)
       return 0;
     ui_shot("1-home-empty");
-    CHECK(ui_shows("+ Add over LAN") && ui_shows("No places yet"), "the empty home");
+    CHECK(ui_shows("+ Find on this network") && ui_shows("+ Add by hand") &&
+              ui_shows("+ Add over LAN") && ui_shows("No places yet"),
+          "the empty home, with the three ways to add");
+    next(S_TO_LAN);
+    return 0;
+  case S_TO_LAN: /* the third row */
+    if (frames == 2 || frames == 4)
+      return KEY_DOWN;
+    if (frames < 6)
+      return 0;
     next(S_HOST);
     return KEY_A;
   case S_HOST:
@@ -354,8 +440,150 @@ uint32_t ui_script_keys(void) {
     CHECK(!net_pc_port_open(LANPAGE_PORT) && ui_shows("not on Wi-Fi any more"),
           "the page stopped and says why");
     pc_address = "192.168.50.123";
+    next(S_FORM);
+    return KEY_A;
+  /* Add by hand, every field typed on the keyboard. */
+  case S_FORM:
+    if (frames == 3)
+      return KEY_UP; /* Add over LAN, then Add by hand */
+    if (frames == 5)
+      return KEY_A;
+    if (frames < 7 || !ui_shows("Name: -"))
+      return 0;
+    ui_shot("15-form");
+    next(S_KB_NAME);
+    return KEY_A;
+  case S_KB_NAME:
+    if (seen == 0 && !ui_shows("Cancel"))
+      return 0;
+    if (++seen == 1) {
+      ui_shot("16-keyboard");
+      CHECK(ui_shows("qwer") || ui_shows("q"), "the keyboard's letters");
+      type_text("Hand music");
+    }
+    if (typing())
+      return 0;
+    next(S_NAMED);
+    return 0;
+  case S_NAMED:
+    if (seen == 0 && !ui_shows("Name: Hand music"))
+      return 0;
+    if (++seen == 1) /* on to Folder, which the form went to */
+      return KEY_A;
+    if (seen == 3)
+      type_text("smb://127.0.0.1:4445/music");
+    if (seen < 4 || typing())
+      return 0;
+    next(S_FOLDERED);
+    return 0;
+  case S_FOLDERED:
+    if (seen == 0 && !ui_shows("Folder: smb://127.0.0.1:4445/music"))
+      return 0;
+    if (++seen == 1)
+      return KEY_A;
+    if (seen == 3)
+      type_text("tester");
+    if (seen < 4 || typing())
+      return 0;
+    next(S_USERED);
+    return 0;
+  case S_USERED:
+    if (seen == 0 && !ui_shows("User: tester"))
+      return 0;
+    if (++seen == 1)
+      return KEY_A;
+    if (seen == 3) {
+      type_text("Test-Pass-1");
+      ntaps--; /* not Done yet: a look first */
+    }
+    if (seen < 4 || typing())
+      return 0;
+    if (seen < 40)
+      return 0;
+    ui_shot("17-password");
+    CHECK(!ui_shows("Test-Pass") && ui_shows("**********1"), "the password as dots, the last letter shown");
+    next(S_PASSED);
+    return KEY_START; /* Done */
+  case S_PASSED:
+    if (!ui_shows("Password: ***********"))
+      return 0;
+    ui_shot("18-form-filled");
+    CHECK(ui_shows("Save"), "Save comes next");
+    next(S_HAND_SAVED);
+    return KEY_A;
+  case S_HAND_SAVED: {
+    const char *t;
+    if (!ui_shows("Saved"))
+      return 0;
+    ui_shot("19-hand-saved");
+    t = card_read(PLACES_FILE);
+    CHECK(strstr(t, "[Hand music]") && strstr(t, "address = smb://127.0.0.1:4445/music") &&
+              strstr(t, "user = tester") && strstr(t, "password = Test-Pass-1"),
+          "typed by hand, in Network.txt: %s", t);
+    next(S_FIND);
+    return KEY_A;
+  }
+  /* Find on this network: the stand-in PC, its shares, one added. */
+  case S_FIND:
+    if (frames >= 2 && frames <= 8 && frames % 2 == 0)
+      return KEY_UP; /* up to the first row */
+    if (frames == 10)
+      return KEY_A;
+    if (frames < 11 || !ui_shows("Pick a PC"))
+      return 0;
+    next(S_FIND_PCS);
+    return 0;
+  case S_FIND_PCS:
+    if (frames < 3)
+      return 0;
+    ui_shot("20-find-pcs");
+    CHECK(ui_shows("TESTPC") && ui_shows("127.0.0.1") && ui_shows("Search again"),
+          "the PC that answered, by name");
+    next(S_FIND_USER);
+    return KEY_A;
+  case S_FIND_USER:
+    if (seen == 0 && !ui_shows("User on TESTPC"))
+      return 0;
+    if (++seen == 1)
+      type_text("tester");
+    if (typing())
+      return 0;
+    next(S_FIND_PASS);
+    return 0;
+  case S_FIND_PASS:
+    if (seen == 0 && (!ui_shows("Password") || !ui_shows("Cancel")))
+      return 0;
+    if (++seen == 1)
+      type_text("Test-Pass-1");
+    if (typing())
+      return 0;
+    next(S_FIND_SHARES);
+    return 0;
+  case S_FIND_SHARES:
+    if (!ui_shows("MUSIC") && !ui_shows("Could not list"))
+      return 0;
+    ui_shot("21-find-shares");
+    CHECK(ui_shows("MUSIC") && !ui_shows("IPC$") && !ui_shows("Could not list"),
+          "the PC's shares, not IPC$");
+    next(S_FIND_FORM);
+    return KEY_A;
+  case S_FIND_FORM:
+    if (!ui_shows("Folder: \\\\127.0.0.1\\MUSIC"))
+      return 0;
+    ui_shot("22-find-form");
+    CHECK(ui_shows("Name: MUSIC") && ui_shows("User: tester"), "the form, filled in from the share");
+    next(S_FIND_SAVED);
+    return KEY_A; /* Save */
+  case S_FIND_SAVED: {
+    const char *t;
+    if (!ui_shows("Saved"))
+      return 0;
+    t = card_read(PLACES_FILE);
+    CHECK(strstr(t, "[MUSIC]") && strstr(t, "address = smb://127.0.0.1/MUSIC"),
+          "found, in Network.txt: %s", t);
     next(S_END);
     return KEY_A;
+  }
   }
   return 0;
 }
@@ -374,9 +602,20 @@ int main(int argc, char **argv) {
   smb_port = atoi(argv[3]);
   remove(mp_sd(PLACES_FILE));
   net_pc_init();
+  {
+    char cmd[700];
+    STARTUPINFOA si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    snprintf(cmd, sizeof cmd, "python -I \"%s/nbns_pc.py\" 13700 240", TESTS_DIR);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+      printf("could not start the stand-in PC\n");
+    Sleep(800);
+  }
   setvbuf(stdout, NULL, _IONBF, 0);
   musicplus_main();
   CHECK(phase == S_END, "the script ran to its end (phase %d)", phase);
+  TerminateProcess(pi.hProcess, 0);
   CHECK(!net_pc_port_open(LANPAGE_PORT), "nothing hosted after leaving");
   if (th)
     CloseHandle(th);

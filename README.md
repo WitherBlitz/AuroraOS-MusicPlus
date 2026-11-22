@@ -3,6 +3,13 @@
 An AuroraOS app (C SDK) for the network places that AuroraOS's **Music Player** overlay plays
 (L + Up + START), and for bringing music from them onto the 3DS's SD card.
 
+- **Find on this network**: Music+ asks the network (NetBIOS name service) for Windows PCs and
+  lists the ones that answer, by name. Pick one, type its user name (`PC\name`, or a Microsoft
+  account's email) and password on the on-screen keyboard, and its shared folders are listed
+  (srvsvc's NetrShareEnum over the PC's IPC$). Pick one to add it as a place.
+- **Add by hand**: a form for a place's name, folder (`\\PC\Share\Folder` or an HTTP folder),
+  user and password, each typed on the on-screen keyboard (tap the keys, or the D-pad and A;
+  B deletes, Y is shift, START is done, SELECT cancels; passwords show as dots).
 - **Add over LAN**: Music+ shows a web address and a code. Open the address on a laptop or phone
   on the same Wi-Fi, type the code, and fill in a shared folder: for example
   `\\192.168.1.20\Music`, with that PC's user and password. The place is saved to
@@ -47,6 +54,9 @@ account.aurora3ds.xyz/developer.
   song of any size fits. File and folder names lose anything FAT refuses (`/ \ : * ? " < > |`)
   and trailing dots, so they stay inside `SD:/Music`. A song that is refused is still read to
   its end before the answer, so the browser sees why.
+- `src/kbd.c`: the on-screen keyboard.
+- `src/disco.c`: finding Windows PCs: a NetBIOS name query and node status query for `*` as
+  broadcasts on UDP 137, then a node status query to each PC that answered without a name.
 - `src/places.c`: reads and changes `Network.txt`, writing it to `Network.txt.new` first.
 - `src/download.c`: downloads in 64 KB pieces into `<song>.part`, renamed once whole.
 - `src/netfiles.c`, `src/netsmb.c`: AuroraOS's own network place code (from `src/os/` in the

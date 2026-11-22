@@ -231,3 +231,56 @@ int net_pc_port_open(u32 port) {
   closesocket(s);
   return ok;
 }
+
+/* ---- UDP (disco.c): one socket on 127.0.0.1 */
+static SOCKET udp = INVALID_SOCKET;
+
+int appnet_udp_bind(u32 port) {
+  struct sockaddr_in sa;
+  if (udp != INVALID_SOCKET)
+    closesocket(udp);
+  udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  memset(&sa, 0, sizeof sa);
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons((u_short)port);
+  sa.sin_addr.s_addr = htonl(0x7F000001u);
+  if (bind(udp, (struct sockaddr *)&sa, sizeof sa)) {
+    strcpy(err, "the UDP port is taken");
+    closesocket(udp);
+    udp = INVALID_SOCKET;
+    return 0;
+  }
+  nonblock(udp);
+  return 1;
+}
+
+void appnet_udp_unbind(void) {
+  if (udp != INVALID_SOCKET)
+    closesocket(udp);
+  udp = INVALID_SOCKET;
+}
+
+uint32_t wifi_udp_state(void) { return udp != INVALID_SOCKET ? 2u : 3u; }
+void wifi_udp_alive(void) {}
+
+int wifi_udp_send(uint32_t ip, uint32_t port, const void *p, uint32_t n) {
+  struct sockaddr_in sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons((u_short)port);
+  sa.sin_addr.s_addr = htonl(ip);
+  return udp != INVALID_SOCKET && sendto(udp, (const char *)p, (int)n, 0, (struct sockaddr *)&sa, sizeof sa) == (int)n;
+}
+
+int wifi_udp_recv(void *p, uint32_t max, uint32_t *ip, uint32_t *port, int take) {
+  struct sockaddr_in sa;
+  int sl = sizeof sa, r;
+  if (udp == INVALID_SOCKET)
+    return -1;
+  r = recvfrom(udp, (char *)p, (int)max, take ? 0 : MSG_PEEK, (struct sockaddr *)&sa, &sl);
+  if (r < 0)
+    return -1;
+  *ip = ntohl(sa.sin_addr.s_addr);
+  *port = ntohs(sa.sin_port);
+  return r;
+}

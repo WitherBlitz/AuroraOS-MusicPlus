@@ -22,7 +22,9 @@
 #include <string.h>
 #include <strings.h>
 
+#include "disco.h"
 #include "download.h"
+#include "kbd.h"
 #include "lanpage.h"
 #include "netfiles.h"
 #include "osnet.h"
@@ -58,7 +60,8 @@
 static const int btn_x[3] = {8, 112, 216};
 static uint32_t accent;
 
-enum { V_HOME, V_HOST, V_BROWSE, V_DOWNLOAD };
+enum { V_HOME, V_HOST, V_BROWSE, V_DOWNLOAD, V_FORM, V_FIND };
+#define HOME_ADD 3 /* the rows before the places: Find, by hand, over LAN */
 static int view = V_HOME, dirty = 1;
 static uint32_t drawn_at;
 
@@ -66,6 +69,19 @@ static uint32_t drawn_at;
 static Place places[PLACES_MAX];
 static int nplaces, hsel, htop, confirm = -1;
 static int seen_saved, seen_songs;
+
+/* Add by hand: the form, also filled in from Find. */
+enum { F_NAME, F_FOLDER, F_USER, F_PASS, F_SAVE, F_ROWS };
+static char f_name[40], f_folder[200], f_user[80], f_pass[80];
+static int fsel;
+static int kb_for = -1; /* what the keyboard types: an F_* field, or K_FIND_* */
+enum { K_FIND_USER = 10, K_FIND_PASS };
+
+/* Find on this network: the PCs, then one's shares. */
+enum { FD_SEARCH, FD_PCS, FD_LOADING, FD_SHARES };
+static int fd_state, fd_sel, fd_top, fd_pc, fd_fresh, fd_nshares;
+static char fd_user[80], fd_pass[80], fd_why[120], fd_ip[16];
+static char fd_shares[32][64];
 
 /* A place's folder */
 typedef struct {
@@ -181,8 +197,8 @@ static int at_place_root(void) { return !strchr(path + 5, '/'); }
 
 static void load_places(void) {
   nplaces = places_load(places, PLACES_MAX);
-  if (hsel > nplaces)
-    hsel = nplaces;
+  if (hsel > HOME_ADD - 1 + nplaces)
+    hsel = HOME_ADD - 1 + nplaces;
   dirty = 1;
 }
 
@@ -299,7 +315,7 @@ static void stop_host(void) {
   if (lanpage_saved())
     for (int i = 0; i < nplaces; i++)
       if (!strcasecmp(places[i].name, lanpage_last()))
-        hsel = i + 1;
+        hsel = i + HOME_ADD;
   view = V_HOME;
   dirty = 1;
 }
@@ -354,6 +370,133 @@ static void downloads_over(int stopped) {
   dirty = 1;
 }
 
+/* ---------------------------------------------------------------- by hand */
+
+static void wipe(char *p, size_t n) {
+  volatile char *v = p;
+  while (n--)
+    *v++ = 0;
+}
+
+static void open_form(void) {
+  view = V_FORM;
+  fsel = f_name[0] && f_folder[0] ? F_SAVE : F_NAME;
+  dirty = 1;
+}
+
+static void form_clear(void) {
+  f_name[0] = f_folder[0] = f_user[0] = 0;
+  wipe(f_pass, sizeof(f_pass));
+}
+
+static void form_field(int f) {
+  static const char *const titles[] = {"Name", "Folder", "User", "Password"};
+  static char *const fields[] = {f_name, f_folder, f_user, f_pass};
+  static const int sizes[] = {sizeof(f_name), sizeof(f_folder), sizeof(f_user), sizeof(f_pass)};
+  kb_for = f;
+  kbd_open(titles[f], fields[f], sizes[f] - 1, f == F_PASS);
+}
+
+/* Save: the same checks as Add over LAN's form (places.c). */
+static void form_save(void) {
+  char nm[40], addr[200], t[120];
+  const char *e = 0;
+  if (!places_name(f_name, nm, sizeof(nm))) {
+    message("The place needs a name", "Type a name for it, such as PC music.");
+    return;
+  }
+  if (!places_address(f_folder, addr, sizeof(addr), &e)) {
+    message("That folder cannot be used", e);
+    return;
+  }
+  if (!places_save(nm, addr, f_user, f_pass, &e)) {
+    message("Not saved", e);
+    return;
+  }
+  form_clear();
+  load_places();
+  for (int i = 0; i < nplaces; i++)
+    if (!strcasecmp(places[i].name, nm))
+      hsel = i + HOME_ADD;
+  view = V_HOME;
+  snprintf(t, sizeof(t), "\"%s\" is on the list, and in the Music Player.", nm);
+  message("Saved", t);
+}
+
+/* ---------------------------------------------------------------- Find */
+
+static void start_find(void) {
+  if (!online())
+    return;
+  netfiles_drop(); /* the PCs' answers come while nothing else runs */
+  fd_why[0] = 0;
+  fd_sel = fd_top = 0;
+  view = V_FIND;
+  dirty = 1;
+  if (!disco_start()) {
+    snprintf(fd_why, sizeof(fd_why), "%s", disco_why());
+    fd_state = FD_PCS;
+    return;
+  }
+  fd_state = FD_SEARCH;
+}
+
+static void find_pick_pc(int i) {
+  const DiscoPc *pc = disco_pc(i);
+  char t[64];
+  if (!pc)
+    return;
+  fd_pc = i;
+  snprintf(fd_ip, sizeof(fd_ip), "%u.%u.%u.%u", (unsigned)(pc->ip >> 24), (unsigned)(pc->ip >> 16 & 255u),
+           (unsigned)(pc->ip >> 8 & 255u), (unsigned)(pc->ip & 255u));
+  snprintf(t, sizeof(t), "User on %s", pc->name[0] ? pc->name : fd_ip);
+  kb_for = K_FIND_USER;
+  kbd_open(t, fd_user, sizeof(fd_user) - 1, 0);
+}
+
+static void find_shares_done(uint32_t st, uint32_t count) {
+  const uint8_t *e = list_buf;
+  fd_nshares = 0;
+  fd_sel = fd_top = 0;
+  if (st != AURORA_FILE_OK) {
+    snprintf(fd_why, sizeof(fd_why), "%s", netfiles_why());
+  } else {
+    fd_why[0] = 0;
+    for (uint32_t i = 0; i < count && fd_nshares < 32; i++) {
+      snprintf(fd_shares[fd_nshares++], sizeof(fd_shares[0]), "%s", (const char *)e + 1);
+      e += 2 + strlen((const char *)e + 1);
+    }
+    if (!fd_nshares)
+      snprintf(fd_why, sizeof(fd_why), "Signed in, but the PC shares no folders.");
+  }
+  netfiles_drop();
+  fd_state = FD_SHARES;
+  dirty = 1;
+}
+
+/* The keyboard was done (1) or cancelled (-1). */
+static void kb_done(int r) {
+  int f = kb_for;
+  kb_for = -1;
+  dirty = 1;
+  if (f >= F_NAME && f <= F_PASS) {
+    static char *const fields[] = {f_name, f_folder, f_user, f_pass};
+    static const int sizes[] = {sizeof(f_name), sizeof(f_folder), sizeof(f_user), sizeof(f_pass)};
+    if (r > 0) {
+      snprintf(fields[f], (size_t)sizes[f], "%s", kbd_text());
+      fsel = f + 1; /* on to the next, and from the password to Save */
+    }
+  } else if (f == K_FIND_USER && r > 0) {
+    snprintf(fd_user, sizeof(fd_user), "%s", kbd_text());
+    kb_for = K_FIND_PASS;
+    kbd_open("Password", "", sizeof(fd_pass) - 1, 1);
+  } else if (f == K_FIND_PASS && r > 0) {
+    snprintf(fd_pass, sizeof(fd_pass), "%s", kbd_text());
+    fd_state = FD_LOADING;
+    fd_fresh = 1;
+  }
+}
+
 /* ---------------------------------------------------------------- the work */
 
 #define WIFI_LOST "The 3DS is not on Wi-Fi any more, so the page cannot be reached. Check Settings > Wi-Fi, then try again."
@@ -399,6 +542,22 @@ static void work(void) {
       if (lanpage_songs() != seen_songs) {
         seen_songs = lanpage_songs();
         dirty = 1;
+      }
+    } else if (view == V_FIND && fd_state == FD_SEARCH) {
+      if (disco_step()) {
+        snprintf(fd_why, sizeof(fd_why), "%s", disco_why());
+        fd_state = FD_PCS;
+        dirty = 1;
+        return;
+      }
+    } else if (view == V_FIND && fd_state == FD_LOADING && kb_for < 0) {
+      uint32_t st = 0, res = 0;
+      int done = netfiles_shares_step(fd_fresh, fd_ip, fd_user, fd_pass, list_buf, LIST_BYTES,
+                                      &st, &res);
+      fd_fresh = 0;
+      if (done) {
+        find_shares_done(st, res);
+        return;
       }
     } else if (view == V_BROWSE && listing) {
       uint32_t st = 0, res = 0;
@@ -465,13 +624,25 @@ static void draw_top(void) {
     bar_top("Network places");
     card(40, 150);
     if (hsel == 0) {
+      gfx_print(SCREEN_TOP, 40, 54, FONT_TITLE, COLOR_WHITE, "Find on this network");
+      text_wrap(SCREEN_TOP, 40, 86, FONT_REGULAR, COLOR_WHITE,
+                "Looks for Windows PCs on this Wi-Fi, then lists a PC's shared "
+                "folders once you type its user name and password.",
+                TW - 80);
+    } else if (hsel == 1) {
+      gfx_print(SCREEN_TOP, 40, 54, FONT_TITLE, COLOR_WHITE, "Add by hand");
+      text_wrap(SCREEN_TOP, 40, 86, FONT_REGULAR, COLOR_WHITE,
+                "Type a shared folder's address (\\\\PC\\Share), its user and "
+                "password on the 3DS's keyboard.",
+                TW - 80);
+    } else if (hsel == 2) {
       gfx_print(SCREEN_TOP, 40, 54, FONT_TITLE, COLOR_WHITE, "Add over LAN");
       text_wrap(SCREEN_TOP, 40, 86, FONT_REGULAR, COLOR_WHITE,
                 "Add a network place from a laptop or phone on the same Wi-Fi: "
                 "Music+ shows a web address to open there, and a code to type.",
                 TW - 80);
     } else {
-      const Place *p = &places[hsel - 1];
+      const Place *p = &places[hsel - HOME_ADD];
       text_fit(SCREEN_TOP, 40, 54, FONT_TITLE, COLOR_WHITE, p->name, TW - 80);
       text_fit(SCREEN_TOP, 40, 84, FONT_REGULAR, C_TEXT2, p->address, TW - 80);
       if (p->user[0]) {
@@ -486,6 +657,44 @@ static void draw_top(void) {
              "The Music Player overlay (L + Up + START) plays these places,", TW - 32);
     text_mid(SCREEN_TOP, TW / 2, 220, FONT_SMALL, C_TEXT2,
              "and the songs you download.", TW - 32);
+  } else if (view == V_FORM) {
+    bar_top("Add by hand");
+    card(40, 170);
+    gfx_print(SCREEN_TOP, 40, 50, FONT_TITLE, COLOR_WHITE, "A shared folder");
+    text_wrap(SCREEN_TOP, 40, 82, FONT_SMALL, COLOR_WHITE,
+              "Folder: \\\\PC\\Share\\Folder, best with the PC's IP address "
+              "(ipconfig on the PC shows it), such as \\\\192.168.1.20\\Music. "
+              "A drive letter such as Z: only works on that PC: use the address "
+              "File Explorer shows beside it. An HTTP folder (http://...) works too.",
+              TW - 80);
+    text_wrap(SCREEN_TOP, 40, 150, FONT_SMALL, C_TEXT2,
+              "User: PC\\name for an account on that PC, or a Microsoft account's "
+              "email. Empty for a guest share. The password is kept on the SD card.",
+              TW - 80);
+  } else if (view == V_FIND) {
+    bar_top("Find on this network");
+    card(40, 170);
+    if (fd_state == FD_SEARCH) {
+      gfx_print(SCREEN_TOP, 40, 54, FONT_TITLE, COLOR_WHITE, "Looking for PCs...");
+      text_wrap(SCREEN_TOP, 40, 90, FONT_REGULAR, COLOR_WHITE,
+                "Windows PCs with file sharing on, on this Wi-Fi, answer in a few seconds.",
+                TW - 80);
+    } else if (fd_state == FD_PCS) {
+      gfx_print(SCREEN_TOP, 40, 54, FONT_TITLE, COLOR_WHITE, "Pick a PC");
+      text_wrap(SCREEN_TOP, 40, 90, FONT_REGULAR, COLOR_WHITE,
+                "Then type its user name (PC\\name, or a Microsoft account's email) and "
+                "password to see its shared folders.",
+                TW - 80);
+    } else {
+      const DiscoPc *pc = disco_pc(fd_pc);
+      snprintf(b, sizeof(b), "%s", pc && pc->name[0] ? pc->name : fd_ip);
+      text_fit(SCREEN_TOP, 40, 54, FONT_TITLE, COLOR_WHITE, b, TW - 80);
+      snprintf(b, sizeof(b), "\\\\%s, as %s", fd_ip, fd_user[0] ? fd_user : "a guest");
+      text_fit(SCREEN_TOP, 40, 86, FONT_REGULAR, C_TEXT2, b, TW - 80);
+      text_wrap(SCREEN_TOP, 40, 116, FONT_REGULAR, COLOR_WHITE,
+                fd_state == FD_LOADING ? "Signing in..." : "Pick a shared folder to add it.",
+                TW - 80);
+    }
   } else if (view == V_HOST) {
     const char *ip = net_address();
     bar_top("Add over LAN");
@@ -564,26 +773,92 @@ static void scroll_to(int *s, int *t, int n) {
 }
 
 static void draw_bottom(void) {
+  if (kbd_on() && !msg_on) {
+    kbd_draw(accent);
+    return;
+  }
   gfx_rect(SCREEN_BOTTOM, 0, 0, BW, SH, C_BG);
   if (view == V_HOME) {
-    int n = 1 + nplaces;
+    static const char *const adds[HOME_ADD] = {"+ Find on this network", "+ Add by hand",
+                                               "+ Add over LAN"};
+    int n = HOME_ADD + nplaces;
     header("Music+");
     scroll_to(&hsel, &htop, n);
     for (int r = 0; r < VISIBLE && htop + r < n; r++) {
       int i = htop + r;
-      if (i == 0)
-        row(r, "+ Add over LAN", 0, hsel == 0, accent);
+      if (i < HOME_ADD)
+        row(r, adds[i], 0, hsel == i, accent);
       else
-        row(r, places[i - 1].name,
-            !strncasecmp(places[i - 1].address, "smb://", 6) ? "Share" : "HTTP",
+        row(r, places[i - HOME_ADD].name,
+            !strncasecmp(places[i - HOME_ADD].address, "smb://", 6) ? "Share" : "HTTP",
             hsel == i, COLOR_WHITE);
     }
-    if (!nplaces)
-      text_mid(SCREEN_BOTTOM, BW / 2, ROW_Y0 + ROW_STEP + 12, FONT_SMALL, C_TEXT2,
-               "No places yet: add one over LAN.", BW - 40);
+    if (!nplaces && htop == 0)
+      text_mid(SCREEN_BOTTOM, BW / 2, ROW_Y0 + HOME_ADD * ROW_STEP + 12, FONT_SMALL, C_TEXT2,
+               "No places yet: add one above.", BW - 40);
     button(0, "B", "Leave");
     button(1, "A", "Open");
-    button(2, "Y", hsel > 0 ? "Remove" : 0);
+    button(2, "Y", hsel >= HOME_ADD ? "Remove" : 0);
+  } else if (view == V_FORM) {
+    static const char *const labels[F_ROWS] = {"Name", "Folder", "User", "Password", "Save"};
+    header("Add by hand");
+    for (int r = 0; r < F_ROWS; r++) {
+      char v[200];
+      if (r == F_SAVE) {
+        row(r, "Save", 0, fsel == r, accent);
+        continue;
+      }
+      if (r == F_PASS) {
+        size_t k = strlen(f_pass);
+        if (k > 20)
+          k = 20;
+        memset(v, '*', k);
+        v[k] = 0;
+      } else {
+        snprintf(v, sizeof(v), "%s", r == F_NAME ? f_name : r == F_FOLDER ? f_folder : f_user);
+      }
+      {
+        char t[260];
+        snprintf(t, sizeof(t), "%s: %s", labels[r], v[0] ? v : "-");
+        row(r, t, 0, fsel == r, v[0] ? COLOR_WHITE : C_TEXT2);
+      }
+    }
+    button(0, "B", "Back");
+    button(1, "A", fsel == F_SAVE ? "Save" : "Type");
+  } else if (view == V_FIND) {
+    header(fd_state == FD_SHARES || fd_state == FD_LOADING ? "Shared folders" : "Windows PCs");
+    if (fd_state == FD_SEARCH || fd_state == FD_LOADING) {
+      text_mid(SCREEN_BOTTOM, BW / 2, 110, FONT_REGULAR, C_TEXT2,
+               fd_state == FD_SEARCH ? "Looking..." : "Signing in...", BW - 40);
+    } else if (fd_state == FD_PCS) {
+      int n = disco_count() + 1;
+      scroll_to(&fd_sel, &fd_top, n);
+      for (int r = 0; r < VISIBLE && fd_top + r < n; r++) {
+        int i = fd_top + r;
+        if (i == disco_count()) {
+          row(r, "Search again", 0, fd_sel == i, accent);
+        } else {
+          const DiscoPc *pc = disco_pc(i);
+          char ip[16];
+          snprintf(ip, sizeof(ip), "%u.%u.%u.%u", (unsigned)(pc->ip >> 24),
+                   (unsigned)(pc->ip >> 16 & 255u), (unsigned)(pc->ip >> 8 & 255u),
+                   (unsigned)(pc->ip & 255u));
+          row(r, pc->name[0] ? pc->name : ip, pc->name[0] ? ip : 0, fd_sel == i, COLOR_WHITE);
+        }
+      }
+      if (!disco_count() && fd_why[0])
+        text_wrap(SCREEN_BOTTOM, 20, ROW_Y0 + ROW_STEP + 10, FONT_SMALL, C_TEXT2, fd_why, BW - 40);
+    } else {
+      scroll_to(&fd_sel, &fd_top, fd_nshares ? fd_nshares : 1);
+      for (int r = 0; r < VISIBLE && fd_top + r < fd_nshares; r++)
+        row(r, fd_shares[fd_top + r], 0, fd_sel == fd_top + r, COLOR_WHITE);
+      if (fd_why[0]) {
+        text_mid(SCREEN_BOTTOM, BW / 2, ROW_Y0 + 8, FONT_SMALL, C_BAD, "Could not list them:", BW - 40);
+        text_wrap(SCREEN_BOTTOM, 20, ROW_Y0 + 24, FONT_SMALL, C_TEXT2, fd_why, BW - 40);
+      }
+    }
+    button(0, "B", "Back");
+    button(1, "A", fd_state == FD_PCS ? "Open" : fd_state == FD_SHARES ? (fd_why[0] ? "Sign in" : "Add") : 0);
   } else if (view == V_HOST) {
     char t[96];
     const char *in_name;
@@ -708,6 +983,14 @@ static uint32_t tapped_button(void) {
 
 static void input(uint32_t k) {
   int t;
+  if (kbd_on() && !msg_on) {
+    int r = kbd_input(k);
+    if (r)
+      kb_done(r);
+    if (k || hid_touch_down())
+      dirty = 1;
+    return;
+  }
   if (msg_on) {
     if (k & (KEY_A | KEY_B) || hid_touch_down()) {
       msg_on = 0;
@@ -731,7 +1014,7 @@ static void input(uint32_t k) {
     dirty = 1;
   switch (view) {
   case V_HOME:
-    if ((t = tapped_row(htop, 1 + nplaces)) >= 0) {
+    if ((t = tapped_row(htop, HOME_ADD + nplaces)) >= 0) {
       if (t == hsel)
         k |= KEY_A;
       hsel = t;
@@ -739,16 +1022,96 @@ static void input(uint32_t k) {
     }
     if (k & KEY_UP && hsel > 0)
       hsel--;
-    if (k & KEY_DOWN && hsel < nplaces)
+    if (k & KEY_DOWN && hsel < HOME_ADD - 1 + nplaces)
       hsel++;
     if (k & (KEY_B | KEY_START))
       app_quit();
     else if (k & KEY_A && hsel == 0)
+      start_find();
+    else if (k & KEY_A && hsel == 1) {
+      form_clear();
+      open_form();
+    } else if (k & KEY_A && hsel == 2)
       start_host();
     else if (k & KEY_A)
-      open_place(hsel - 1);
-    else if (k & KEY_Y && hsel > 0)
-      confirm = hsel - 1;
+      open_place(hsel - HOME_ADD);
+    else if (k & KEY_Y && hsel >= HOME_ADD)
+      confirm = hsel - HOME_ADD;
+    break;
+  case V_FORM:
+    if ((t = tapped_row(0, F_ROWS)) >= 0) {
+      if (t == fsel)
+        k |= KEY_A;
+      fsel = t;
+    }
+    if (k & KEY_UP && fsel > 0)
+      fsel--;
+    if (k & KEY_DOWN && fsel < F_ROWS - 1)
+      fsel++;
+    if (k & KEY_B) {
+      form_clear();
+      view = V_HOME;
+    } else if (k & KEY_A) {
+      if (fsel == F_SAVE)
+        form_save();
+      else
+        form_field(fsel);
+    }
+    break;
+  case V_FIND:
+    if (k & KEY_B) {
+      if (fd_state == FD_SHARES || fd_state == FD_LOADING) {
+        netfiles_drop();
+        fd_state = FD_PCS;
+        fd_sel = fd_pc;
+      } else {
+        disco_stop();
+        view = V_HOME;
+      }
+      wipe(fd_pass, sizeof(fd_pass));
+      break;
+    }
+    if (fd_state == FD_PCS) {
+      int n = disco_count() + 1;
+      if ((t = tapped_row(fd_top, n)) >= 0) {
+        if (t == fd_sel)
+          k |= KEY_A;
+        fd_sel = t;
+      }
+      if (k & KEY_UP && fd_sel > 0)
+        fd_sel--;
+      if (k & KEY_DOWN && fd_sel < n - 1)
+        fd_sel++;
+      if (k & KEY_A) {
+        if (fd_sel == disco_count())
+          start_find();
+        else
+          find_pick_pc(fd_sel);
+      }
+    } else if (fd_state == FD_SHARES) {
+      if (fd_why[0]) {
+        if (k & KEY_A)
+          find_pick_pc(fd_pc); /* sign in again */
+        break;
+      }
+      if ((t = tapped_row(fd_top, fd_nshares)) >= 0) {
+        if (t == fd_sel)
+          k |= KEY_A;
+        fd_sel = t;
+      }
+      if (k & KEY_UP && fd_sel > 0)
+        fd_sel--;
+      if (k & KEY_DOWN && fd_sel < fd_nshares - 1)
+        fd_sel++;
+      if (k & KEY_A && fd_nshares) {
+        snprintf(f_name, sizeof(f_name), "%s", fd_shares[fd_sel]);
+        snprintf(f_folder, sizeof(f_folder), "\\\\%s\\%s", fd_ip, fd_shares[fd_sel]);
+        snprintf(f_user, sizeof(f_user), "%s", fd_user);
+        snprintf(f_pass, sizeof(f_pass), "%s", fd_pass);
+        wipe(fd_pass, sizeof(fd_pass));
+        open_form(); /* a look, a name, then Save */
+      }
+    }
     break;
   case V_HOST:
     if (k & KEY_B)
@@ -805,6 +1168,7 @@ static void input(uint32_t k) {
 
 /* HOME, or leaving: nothing stays hosted, no connection stays open. */
 static void leave(void) {
+  disco_stop();
   lanpage_stop();
   download_stop();
   netfiles_drop();
@@ -827,7 +1191,8 @@ int main(void) {
   while (app_loop()) {
     input(hid_keys_down());
     work();
-    if (dirty || ((view == V_DOWNLOAD || view == V_HOST || listing) &&
+    if (dirty || ((view == V_DOWNLOAD || view == V_HOST || listing ||
+                   (view == V_FIND && (fd_state == FD_SEARCH || fd_state == FD_LOADING))) &&
                   sys_millis() - drawn_at >= 250u))
       draw();
   }

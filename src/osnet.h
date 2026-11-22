@@ -38,6 +38,14 @@ uint32_t wifi_tcp_tx_room(void);
 void wifi_tcp_close(uint32_t how);
 void wifi_tcp_alive(void);
 
+/* AppNet.c and WiFiUdp.c: one UDP port, in the background (disco.c). */
+int appnet_udp_bind(u32 port);
+void appnet_udp_unbind(void);
+uint32_t wifi_udp_state(void);
+int wifi_udp_send(uint32_t ip, uint32_t port, const void *p, uint32_t n);
+int wifi_udp_recv(void *p, uint32_t max, uint32_t *ip, uint32_t *port, int take);
+void wifi_udp_alive(void);
+
 /* Timer9.c */
 uint32_t timer_ticks(void);
 uint32_t timer_us_since(uint32_t t0);

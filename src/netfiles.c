@@ -936,3 +936,37 @@ int netfiles_step(int fresh, const char *path, u32 op, u32 offset, u8 *dst,
                  : http_step(pl, fresh, rest, op, offset, dst, max, progress,
                              status, result);
 }
+
+/* Music+: a PC's shares (netsmb.c lists them for a LIST on "IPC$"). */
+int netfiles_shares_step(int fresh, const char *host, const char *user, const char *pass,
+                         u8 *dst, u32 max, u32 *status, u32 *result) {
+  static NetPlace pl;
+  static u32 progress;
+  if (fresh) {
+    const char *slash = user;
+    net_reason[0] = 0;
+    while (*slash && *slash != '\\')
+      slash++;
+    pl.smb = 1;
+#ifndef SHARES_PORT
+#define SHARES_PORT 445u /* the PC tests' SMB server is elsewhere */
+#endif
+    pl.port = SHARES_PORT;
+    scopy(pl.name, "PC", sizeof(pl.name));
+    scopy(pl.host, host, sizeof(pl.host));
+    scopy(pl.share, "IPC$", sizeof(pl.share));
+    pl.base[0] = 0;
+    if (*slash) { /* PC\name: the domain, then the user */
+      u32 n = (u32)(slash - user) < sizeof(pl.domain) - 1u ? (u32)(slash - user) : sizeof(pl.domain) - 1u;
+      copy((u8 *)pl.domain, (const u8 *)user, n);
+      pl.domain[n] = 0;
+      scopy(pl.user, slash + 1, sizeof(pl.user));
+    } else {
+      pl.domain[0] = 0;
+      scopy(pl.user, user, sizeof(pl.user));
+    }
+    scopy(pl.pass, pass, sizeof(pl.pass));
+    progress = 0;
+  }
+  return smb_step(&pl, fresh, "", AURORA_FILE_LIST, 0, dst, max, &progress, status, result);
+}

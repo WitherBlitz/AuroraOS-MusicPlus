@@ -170,6 +170,9 @@ int ui_shows(const char *text) {
 void gfx_present(void) {}
 
 static uint32_t keys;
+static int touch_on, touch_x, touch_y;
+/* The script's tap this frame, if any (test_ui.c). */
+int ui_script_touch(int *x, int *y);
 
 bool app_loop(void) {
   if (quit || !ui_script_running())
@@ -177,17 +180,17 @@ bool app_loop(void) {
   Sleep(16); /* a frame */
   micros += 16667;
   keys = ui_script_keys();
+  touch_on = ui_script_touch(&touch_x, &touch_y);
   return true;
 }
 
 void app_quit(void) { quit = 1; }
 uint32_t hid_keys_down(void) { return keys; }
-bool hid_touch_down(void) { return false; }
-int hid_touch_x(void) { return -1; }
-int hid_touch_y(void) { return -1; }
+bool hid_touch_down(void) { return touch_on != 0; }
+int hid_touch_x(void) { return touch_on ? touch_x : -1; }
+int hid_touch_y(void) { return touch_on ? touch_y : -1; }
 bool hid_touch_in(int x, int y, int w, int h) {
-  (void)x, (void)y, (void)w, (void)h;
-  return false;
+  return touch_on && touch_x >= x && touch_x < x + w && touch_y >= y && touch_y < y + h;
 }
 uint32_t hid_wait(uint32_t k) { return k; }
 
