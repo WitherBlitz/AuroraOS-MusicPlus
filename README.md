@@ -82,7 +82,7 @@ x86-windows-gnu`):
     `.part` left);
   - downloads from a local SMB server (impacket, made-up account) and an HTTP folder, compared
     byte for byte, including resuming a `.part`.
-- **`test_ui`** (21 checks) runs the real screens with the SDK's drawing and buttons standing in.
+- **`test_ui`** (32 checks) runs the real screens with the SDK's drawing and buttons standing in.
   It goes through a whole session (Add over LAN with a laptop thread saving a place and sending
   a song, browsing, downloading, removing) and records screenshots, which `render.py` draws.
 
